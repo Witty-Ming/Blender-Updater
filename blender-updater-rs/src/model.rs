@@ -45,6 +45,8 @@ pub struct CheckResult {
     pub kind: String,
     pub channel: String,
     pub current_version: String,
+    /// 纯版本号（去掉 " LTS" 之类后缀），用于拼官方文档路径
+    pub current_num: String,
     pub current_hash: String,
     pub series: String,
     pub latest_version: String,
@@ -57,6 +59,8 @@ pub struct CheckResult {
     pub current_build_date: String,
     /// 来源说明，例如「官方稳定版 · 5.2 系列」
     pub source_note: String,
+    /// 官方 release notes 页面
+    pub changelog_url: String,
     /// 更高的稳定版本线（不自动更新，只提示）
     pub higher_version: String,
     pub higher_series: String,
@@ -78,6 +82,7 @@ impl CheckResult {
             kind: "error".into(),
             channel: channel.into(),
             current_version: current.into(),
+            current_num: String::new(),
             current_hash: String::new(),
             series: String::new(),
             latest_version: String::new(),
@@ -86,6 +91,7 @@ impl CheckResult {
             current_cycle: String::new(),
             current_build_date: String::new(),
             source_note: String::new(),
+            changelog_url: String::new(),
             higher_version: String::new(),
             higher_series: String::new(),
             higher_url: String::new(),

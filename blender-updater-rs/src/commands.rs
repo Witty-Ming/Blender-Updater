@@ -1,6 +1,7 @@
 //! 前端命令入口：扫描、检查更新、执行更新、快照、设置。
 
 use crate::buildinfo;
+use crate::changelog::{self, Changelog, TRANSLATE_BATCH};
 use crate::config::{self, AppConfig};
 use crate::daily::DailySource;
 use crate::downloader;
@@ -203,6 +204,7 @@ fn do_check(path: &Path, channel: &str) -> CheckResult {
         kind: kind.into(),
         channel: channel.into(),
         current_version: current,
+        current_num: current_num.clone(),
         current_hash,
         series: series.clone(),
         latest_version: latest_num,
@@ -223,6 +225,11 @@ fn do_check(path: &Path, channel: &str) -> CheckResult {
             } else {
                 format!("每日构建 · {} 分支 · {}版{}", build.branch, tag, release_hint)
             }
+        },
+        changelog_url: if is_release {
+            format!("https://developer.blender.org/docs/release_notes/{}/", series)
+        } else {
+            "https://builder.blender.org/download/daily/".to_string()
         },
         higher_version: String::new(),
         higher_series: String::new(),
@@ -411,6 +418,62 @@ pub async fn start_update(app: AppHandle, path: String, channel: String) -> Resu
 pub fn cancel_update() -> bool {
     CANCELLED.store(true, Ordering::Relaxed);
     true
+}
+
+// ───────────────────────── 更新内容 ─────────────────────────
+
+/// 抓「这次更新修了什么」。失败一律降级返回，不返回 Err。
+#[tauri::command]
+pub async fn fetch_changelog(path: String, channel: String) -> Result<Changelog, String> {
+    let p = PathBuf::from(&path);
+    let ch = channel.clone();
+    // 命中 CHECK_CACHE 时是纯内存操作，不会再发网络请求
+    let check = tauri::async_runtime::spawn_blocking(move || do_check(&p, &ch))
+        .await
+        .map_err(|e| format!("读取版本信息失败：{}", e))?;
+
+    if check.status != "update" {
+        return Ok(Changelog::empty(
+            &check.current_num,
+            &check.latest_version,
+            &check.changelog_url,
+            "当前没有可更新的版本",
+        ));
+    }
+    if channel == "daily" {
+        return Ok(Changelog::empty(
+            &check.current_num,
+            &check.latest_version,
+            &check.changelog_url,
+            "每日构建是开发中的构建，官方不提供逐条更新说明",
+        ));
+    }
+
+    let series = check.series.clone();
+    let from = check.current_num.clone();
+    let to = check.latest_version.clone();
+    let url = check.changelog_url.clone();
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        crate::changelog::fetch(&series, &from, &to, &url)
+    })
+    .await
+    .map_err(|e| format!("获取更新内容失败：{}", e))?;
+
+    Ok(result)
+}
+
+/// 批量翻译更新条目（单次最多 TRANSLATE_BATCH 条，前端分片调用）。
+/// 失败项返回 null，前端保留英文原文。
+#[tauri::command]
+pub async fn translate_changelog(texts: Vec<String>) -> Vec<Option<String>> {
+    let batch: Vec<String> = texts.into_iter().take(TRANSLATE_BATCH).collect();
+    if batch.is_empty() {
+        return Vec::new();
+    }
+    tauri::async_runtime::spawn_blocking(move || changelog::translate(&batch))
+        .await
+        .unwrap_or_default()
 }
 
 // ───────────────────────── 快照 ─────────────────────────

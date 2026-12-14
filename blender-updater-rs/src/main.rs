@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod buildinfo;
+mod changelog;
 mod commands;
 mod config;
 mod daily;
@@ -35,6 +36,8 @@ fn main() {
             commands::check_update,
             commands::start_update,
             commands::cancel_update,
+            commands::fetch_changelog,
+            commands::translate_changelog,
             commands::list_snapshots,
             commands::make_snapshot,
             commands::restore_snapshot,

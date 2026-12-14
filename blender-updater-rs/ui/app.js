@@ -58,7 +58,8 @@ const state = {
   checking: false,
   snapshots: [],
   settings: null,
-  keepCount: 5
+  keepCount: 5,
+  cl: null              // 当前显示的更新内容（见 renderChangelog）
 };
 
 function ckey(path, channel) {
@@ -196,7 +197,10 @@ function renderResult() {
   const slot = $('card-slot');
   slot.innerHTML = '';
 
-  if (!state.selected) return;
+  if (!state.selected) {
+    updateChangelog();
+    return;
+  }
 
   const r = currentResult();
   if (!r) {
@@ -208,6 +212,7 @@ function renderResult() {
     left.appendChild(el('div', 'info-line', '点击右侧「检查更新」获取 ' + (state.channel === 'daily' ? '每日构建' : '稳定版') + ' 通道的最新信息'));
     card.appendChild(left);
     slot.appendChild(card);
+    updateChangelog();
     return;
   }
 
@@ -283,6 +288,276 @@ function renderResult() {
     hc.appendChild(body);
     slot.appendChild(hc);
   }
+
+  updateChangelog();
+}
+
+/* ───────────── 更新内容 ───────────── */
+
+/* 单批翻译条数，与后端 TRANSLATE_BATCH 保持一致 */
+const TRANSLATE_CHUNK = 20;
+
+function changelogKey(r) {
+  return String(state.selected || '').toLowerCase() + '|' + r.channel + '|' +
+    (r.current_num || r.current_version || '') + '>' + (r.latest_version || '');
+}
+
+/* 只有「可更新」时才加载；key 不变就复用已有数据 */
+function updateChangelog() {
+  const r = currentResult();
+  if (!r || r.status !== 'update') {
+    if (state.cl) state.cl = null;
+    renderChangelog();
+    return;
+  }
+  const key = changelogKey(r);
+  if (state.cl && state.cl.key === key) {
+    renderChangelog();
+    return;
+  }
+  state.cl = {
+    key: key,
+    r: r,
+    loading: true,
+    data: null,
+    error: '',
+    expanded: false,
+    zh: {},
+    translating: false,
+    done: 0
+  };
+  renderChangelog();
+  fetchChangelog(r, key);
+}
+
+async function fetchChangelog(r, key) {
+  try {
+    const data = await inv('fetch_changelog', { path: state.selected, channel: r.channel });
+    const cl = state.cl;
+    if (!cl || cl.key !== key) return;
+    cl.data = data;
+    cl.loading = false;
+  } catch (e) {
+    const cl = state.cl;
+    if (!cl || cl.key !== key) return;
+    cl.loading = false;
+    cl.error = String(e);
+  }
+  renderChangelog();
+}
+
+/* 需要翻译的英文条目（逐条修复 + 兼容性变更） */
+function changelogTexts(data) {
+  const out = [];
+  if (!data) return out;
+  (data.groups || []).forEach(function (g) {
+    (g.items || []).forEach(function (it) {
+      if (it.text) out.push(it.text);
+    });
+  });
+  (data.highlights || []).forEach(function (t) {
+    if (t) out.push(t);
+  });
+  return out;
+}
+
+async function translateChangelog() {
+  const cl = state.cl;
+  if (!cl || !cl.data || cl.translating) return;
+  const all = changelogTexts(cl.data);
+  if (!all.length) return;
+
+  cl.translating = true;
+  cl.done = all.filter(function (t) { return !!cl.zh[t]; }).length;
+  renderChangelog();
+
+  let queue = all.filter(function (t) { return !cl.zh[t]; });
+  for (let i = 0; i < queue.length; i += TRANSLATE_CHUNK) {
+    const batch = queue.slice(i, i + TRANSLATE_CHUNK);
+    try {
+      const res = await inv('translate_changelog', { texts: batch });
+      const now = state.cl;
+      if (!now || now.key !== cl.key) return;
+      (res || []).forEach(function (zh, k) {
+        if (zh && batch[k]) now.zh[batch[k]] = zh;
+      });
+      now.done = all.filter(function (t) { return !!now.zh[t]; }).length;
+    } catch (e) { /* 单批失败就跳过，保留英文原文 */ }
+    const live = state.cl;
+    if (!live || live.key !== cl.key) return;
+    renderChangelog();
+  }
+
+  const fin = state.cl;
+  if (fin && fin.key === cl.key && fin.translating) {
+    fin.translating = false;
+    renderChangelog();
+  }
+}
+
+function changelogItemNode(item, cl) {
+  const row = el('div', 'cl-item');
+  const txt = el('div', 'cl-text');
+  const zh = cl.zh[item.text];
+  if (zh) {
+    const line = el('div', 'cl-zh');
+    if (item.tag) {
+      line.appendChild(el('span', 'cl-tag', item.tag));
+      line.appendChild(document.createTextNode(' ' + zh));
+    } else {
+      line.textContent = zh;
+    }
+    txt.appendChild(line);
+    txt.appendChild(el('div', 'cl-en', item.text));
+  } else {
+    const line = el('div', 'cl-en cl-solo');
+    if (item.tag) {
+      line.appendChild(el('span', 'cl-tag', item.tag));
+      line.appendChild(document.createTextNode(' ' + item.text));
+    } else {
+      line.textContent = item.text;
+    }
+    txt.appendChild(line);
+  }
+  row.appendChild(txt);
+  return row;
+}
+
+function renderPatchBody(body, cl) {
+  const groups = cl.data.groups || [];
+  let total = 0;
+  groups.forEach(function (g) { total += (g.items || []).length; });
+  const limit = cl.expanded ? total : 6;
+  let shown = 0;
+
+  groups.forEach(function (g) {
+    if (shown >= limit) return;
+    const items = g.items || [];
+    if (!items.length) return;
+    const take = Math.min(items.length, limit - shown);
+    const box = el('div', 'cl-group');
+    const gh = el('div', 'cl-group-head');
+    gh.appendChild(el('span', 'cl-ver', g.version));
+    gh.appendChild(el('span', 'cl-count', items.length + ' 条'));
+    box.appendChild(gh);
+    for (let i = 0; i < take; i++) {
+      box.appendChild(changelogItemNode(items[i], cl));
+    }
+    shown += take;
+    body.appendChild(box);
+  });
+
+  if (total > 6) {
+    const btn = el('button', 'cl-more', cl.expanded ? '收起' : '展开全部 ' + total + ' 条');
+    btn.addEventListener('click', function () {
+      cl.expanded = !cl.expanded;
+      renderChangelog();
+    });
+    body.appendChild(btn);
+  }
+}
+
+function renderSeriesBody(body, cl) {
+  const d = cl.data;
+  const hs = d.highlights || [];
+  const stats = d.stats || [];
+
+  if (hs.length) {
+    body.appendChild(el('div', 'cl-sec', '兼容性变更'));
+    hs.forEach(function (t) {
+      body.appendChild(changelogItemNode({ text: t, tag: '' }, cl));
+    });
+  }
+
+  if (stats.length) {
+    body.appendChild(el('div', 'cl-sec', '本系列修复分布（共 ' + d.total + ' 处）'));
+    const max = stats.reduce(function (m, s) { return Math.max(m, s.count); }, 1);
+    const limit = cl.expanded ? stats.length : 8;
+    stats.slice(0, limit).forEach(function (s) {
+      const row = el('div', 'cl-stat');
+      row.appendChild(el('span', 'cl-stat-name', s.name));
+      const bar = el('div', 'cl-bar');
+      const fill = el('div', 'cl-bar-fill');
+      fill.style.width = Math.round((s.count / max) * 100) + '%';
+      bar.appendChild(fill);
+      row.appendChild(bar);
+      row.appendChild(el('span', 'cl-stat-num', String(s.count)));
+      body.appendChild(row);
+    });
+    if (stats.length > 8) {
+      const btn = el('button', 'cl-more', cl.expanded ? '收起' : '展开全部 ' + stats.length + ' 个模块');
+      btn.addEventListener('click', function () {
+        cl.expanded = !cl.expanded;
+        renderChangelog();
+      });
+      body.appendChild(btn);
+    }
+  }
+
+  if (!hs.length && !stats.length) {
+    body.appendChild(el('div', 'cl-empty', '官方暂时没有这两个版本的更新说明'));
+  }
+}
+
+function renderChangelog() {
+  const slot = $('changelog-slot');
+  if (!slot) return;
+  slot.innerHTML = '';
+  const cl = state.cl;
+  if (!cl) return;
+
+  const card = el('div', 'card cl-card');
+
+  /* 头部：标题 + 版本区间 + 操作 */
+  const head = el('div', 'cl-head');
+  const hl = el('div', 'cl-head-left');
+  hl.appendChild(el('div', 'cl-title', '更新内容'));
+  const r = cl.r || {};
+  const from = (cl.data && cl.data.version_from) || r.current_num || r.current_version || '';
+  const to = (cl.data && cl.data.version_to) || r.latest_version || '';
+  if (from || to) {
+    hl.appendChild(el('div', 'cl-sub', from + ' → ' + to));
+  }
+  head.appendChild(hl);
+
+  const hr = el('div', 'cl-head-right');
+  if (cl.data && cl.data.available) {
+    const texts = changelogTexts(cl.data);
+    const pending = texts.filter(function (t) { return !cl.zh[t]; });
+    if (cl.translating) {
+      hr.appendChild(el('span', 'cl-progress', '翻译中 ' + cl.done + '/' + texts.length));
+    } else if (pending.length) {
+      const tbtn = el('button', 'cl-btn', '译成中文');
+      tbtn.addEventListener('click', translateChangelog);
+      hr.appendChild(tbtn);
+    }
+  }
+  const linkBtn = el('button', 'cl-link', '官方说明 ↗');
+  linkBtn.addEventListener('click', function () {
+    const url = (cl.data && cl.data.url) || r.changelog_url;
+    if (url) inv('open_path', { path: url });
+  });
+  hr.appendChild(linkBtn);
+  head.appendChild(hr);
+  card.appendChild(head);
+
+  /* 主体 */
+  const body = el('div', 'cl-body');
+  if (cl.loading) {
+    body.appendChild(el('div', 'cl-empty', '正在获取官方更新说明…'));
+  } else if (cl.error) {
+    body.appendChild(el('div', 'cl-empty', '获取失败：' + cl.error));
+  } else if (!cl.data || !cl.data.available) {
+    body.appendChild(el('div', 'cl-empty',
+      (cl.data && cl.data.message) || '官方暂时没有这两个版本的更新说明'));
+  } else if (cl.data.mode === 'patch') {
+    renderPatchBody(body, cl);
+  } else {
+    renderSeriesBody(body, cl);
+  }
+  card.appendChild(body);
+
+  slot.appendChild(card);
 }
 
 function refreshActions() {
